@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -15,12 +16,13 @@ const journalctl = "/usr/bin/journalctl"
 
 // ServiceStatus represents the parsed state of a systemd service.
 type ServiceStatus struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	LoadState   string `json:"load_state"`
-	ActiveState string `json:"active_state"`
-	SubState    string `json:"sub_state"`
-	Unit        string `json:"unit"`
+	Name          string `json:"name"`
+	Description   string `json:"description"`
+	LoadState     string `json:"load_state"`
+	ActiveState   string `json:"active_state"`
+	SubState      string `json:"sub_state"`
+	Unit          string `json:"unit"`
+	UnitFileState string `json:"unit_file_state,omitempty"` // enabled / disabled / static / masked / alias / indirect / generated
 }
 
 // ServiceDetail holds verbose information about a single service.
@@ -52,17 +54,53 @@ func NewManager() (*Manager, error) {
 	return mgr, nil
 }
 
-// ListServices returns all loaded systemd units, optionally filtered by a glob pattern.
+// ListServices returns every available systemd service on disk, optionally
+// filtered by a glob pattern. Each entry carries both the unit-file enablement
+// state (enabled/disabled/static/masked) and the runtime load/active/sub state.
 func (m *Manager) ListServices(ctx context.Context, pattern string) ([]ServiceStatus, error) {
-	args := []string{"list-units", "--type=service", "--all", "--no-legend", "--no-pager"}
-	if pattern != "" {
-		args = append(args, pattern)
-	}
-	out, err := m.runCmd(ctx, m.systemctlPath, args...)
+	// Phase 1: list-unit-files — every service on disk regardless of load state.
+	ufOut, err := m.runCmd(ctx, m.systemctlPath,
+		"list-unit-files", "--type=service", "--no-legend", "--no-pager",
+	)
 	if err != nil {
-		return nil, fmt.Errorf("list units: %w", err)
+		return nil, fmt.Errorf("list unit files: %w", err)
 	}
-	return parseListUnits(string(out))
+	all := parseUnitFiles(string(ufOut))
+
+	// Phase 2: systemctl show on every discovered unit to get runtime states.
+	// This loads never-loaded units (e.g. ollama) on demand, unlike list-units --all
+	// which only shows units already known to systemd. Template units (containing @)
+	// are excluded because systemctl show rejects them.
+	unitNames := make([]string, 0, len(all))
+	for _, s := range all {
+		if !strings.Contains(s.Unit, "@") {
+			unitNames = append(unitNames, s.Unit)
+		}
+	}
+	if len(unitNames) > 0 {
+		showOut, err := m.runCmd(ctx, m.systemctlPath,
+			append([]string{"show", "--no-pager",
+				"--property=Id,Description,LoadState,ActiveState,SubState"}, unitNames...)...,
+		)
+		if err == nil {
+			overlayShowStates(all, parseShowMultiOutput(string(showOut)))
+		}
+	}
+
+	// Optional glob filter.
+	if pattern != "" {
+		filtered := make([]ServiceStatus, 0, len(all))
+		for _, s := range all {
+			if matched, _ := filepath.Match(pattern, s.Name); matched {
+				filtered = append(filtered, s)
+			} else if matched, _ := filepath.Match(pattern, s.Unit); matched {
+				filtered = append(filtered, s)
+			}
+		}
+		all = filtered
+	}
+
+	return all, nil
 }
 
 // StartService starts a service by name.
@@ -137,8 +175,9 @@ func (m *Manager) GetServiceLogs(ctx context.Context, name string, lines int) (s
 	return strings.TrimSpace(string(out)), nil
 }
 
-// parseListUnits parses the columnar output of `systemctl list-units --no-legend`.
-func parseListUnits(output string) ([]ServiceStatus, error) {
+// parseUnitFiles parses the columnar output of `systemctl list-unit-files --no-legend`.
+// Columns: UNIT FILE, STATE (enabled / disabled / static / masked / indirect / generated).
+func parseUnitFiles(output string) []ServiceStatus {
 	lines := strings.Split(strings.TrimSpace(output), "\n")
 	services := make([]ServiceStatus, 0, len(lines))
 	for _, line := range lines {
@@ -146,25 +185,83 @@ func parseListUnits(output string) ([]ServiceStatus, error) {
 		if line == "" {
 			continue
 		}
-		// Columns: UNIT LOAD ACTIVE SUB DESCRIPTION
-		fields := splitFields(line, 5)
-		if len(fields) < 4 {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
 			continue
 		}
-		desc := ""
-		if len(fields) >= 5 {
-			desc = fields[4]
-		}
 		services = append(services, ServiceStatus{
-			Name:        fields[0],
-			Description: desc,
-			LoadState:   fields[1],
-			ActiveState: fields[2],
-			SubState:    fields[3],
-			Unit:        fields[0],
+			Name:          stripSuffix(fields[0], ".service"),
+			Unit:          fields[0],
+			UnitFileState: fields[1],
+			Description:   fields[0],
 		})
 	}
-	return services, nil
+	return services
+}
+
+// parseShowMultiOutput parses the multi-stanza output of `systemctl show unit1 unit2 ...`.
+// Each stanza is key=value lines separated by a blank line. Boundaries are detected at
+// Id= (the first property we requested), which also carries the unit name.
+func parseShowMultiOutput(output string) []ServiceStatus {
+	stanzas := strings.Split(strings.TrimSpace(output), "\n\n")
+	services := make([]ServiceStatus, 0, len(stanzas))
+	for _, stanza := range stanzas {
+		stanza = strings.TrimSpace(stanza)
+		if stanza == "" {
+			continue
+		}
+		var s ServiceStatus
+		for _, line := range strings.Split(stanza, "\n") {
+			parts := strings.SplitN(line, "=", 2)
+			if len(parts) != 2 {
+				continue
+			}
+			switch parts[0] {
+			case "Id":
+				s.Unit = parts[1]
+				s.Name = stripSuffix(parts[1], ".service")
+			case "Description":
+				s.Description = parts[1]
+			case "LoadState":
+				s.LoadState = parts[1]
+			case "ActiveState":
+				s.ActiveState = parts[1]
+			case "SubState":
+				s.SubState = parts[1]
+			}
+		}
+		if s.Name != "" {
+			services = append(services, s)
+		}
+	}
+	return services
+}
+
+// overlayShowStates applies the runtime states from src (from systemctl show) onto
+// the corresponding entries in dst (from list-unit-files), matching by Unit.
+func overlayShowStates(dst []ServiceStatus, src []ServiceStatus) {
+	byUnit := make(map[string]int, len(dst))
+	for i, d := range dst {
+		byUnit[d.Unit] = i
+	}
+	for _, s := range src {
+		if idx, ok := byUnit[s.Unit]; ok {
+			dst[idx].LoadState = s.LoadState
+			dst[idx].ActiveState = s.ActiveState
+			dst[idx].SubState = s.SubState
+			if s.Description != "" {
+				dst[idx].Description = s.Description
+			}
+		}
+	}
+}
+
+// stripSuffix removes suffix s from v when v ends with s.
+func stripSuffix(v, s string) string {
+	if strings.HasSuffix(v, s) {
+		return v[:len(v)-len(s)]
+	}
+	return v
 }
 
 // parseShowOutput parses `systemctl show` key=value output into a ServiceDetail.
@@ -181,6 +278,8 @@ func parseShowOutput(name, output string) (*ServiceDetail, error) {
 		}
 		key, value := parts[0], parts[1]
 		switch key {
+		case "Id":
+			d.Unit = value
 		case "Description":
 			d.Description = value
 		case "LoadState":
@@ -192,29 +291,20 @@ func parseShowOutput(name, output string) (*ServiceDetail, error) {
 		case "PIDFile":
 			d.PID = value
 		case "MainPID":
-			d.MainPID = value
+			// Omit zero-value PIDs.
+			if value != "0" {
+				d.MainPID = value
+			}
 		case "MemoryCurrent":
-			d.MemoryCurrent = value
+			// systemd returns [not set] when the service has never reported memory.
+			if value != "[not set]" {
+				d.MemoryCurrent = value
+			}
 		case "ActiveEnterTimestamp":
 			d.Uptime = value
 		}
 	}
 	return d, nil
-}
-
-// splitFields splits a line into at most n fields, preserving the last field
-// as the remainder (so descriptions with spaces are kept whole).
-func splitFields(line string, n int) []string {
-	fields := strings.Fields(line)
-	if len(fields) <= n {
-		return fields
-	}
-	// Merge excess fields into the last slot (description).
-	last := strings.Join(fields[n-1:], " ")
-	result := make([]string, n)
-	copy(result, fields[:n-1])
-	result[n-1] = last
-	return result
 }
 
 func (m *Manager) runCmd(ctx context.Context, name string, args ...string) ([]byte, error) {

@@ -1,5 +1,7 @@
 {
-    "bind_address": "127.0.0.1:8443",
+    "socket_type": "unix",
+    "socket_address": "/var/run/daemonbox/agent.sock",
+    "socket_mode": "0660",
     "allowed_paths": [
         "/etc",
         "/home",

@@ -6,13 +6,25 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
 // Config holds the full daemonbox-agent configuration.
 type Config struct {
 	// BindAddress is the IP:port the HTTP server listens on (default "127.0.0.1:8443").
+	// Deprecated: use SocketType + SocketAddress instead.
 	BindAddress string `json:"bind_address"`
+
+	// SocketType is the transport protocol: "tcp" or "unix" (default).
+	SocketType string `json:"socket_type"`
+	// SocketAddress is the address to listen on.
+	//   TCP:  "host:port" (default "127.0.0.1:8443")
+	//   UNIX: "/path/to/socket" (default "/var/run/daemonbox/agent.sock")
+	SocketAddress string `json:"socket_address"`
+	// SocketMode is the file permission mode for UNIX sockets (default "0660").
+	SocketMode string `json:"socket_mode"`
+
 	// AuthToken is the shared secret required by every API request (X-DAEMONBOX-TOKEN).
 	AuthToken string `json:"auth_token"`
 	// AllowedPaths is the allowlist of directory prefixes for filesystem operations.
@@ -44,10 +56,12 @@ func Load(configPath string) (*Config, error) {
 	return cfg, nil
 }
 
-// Default returns a Config populated with safe defaults.
+// Default returns a Config populated with safe defaults (UNIX socket transport).
+// SocketType and SocketAddress are left empty so normalise() can apply backward
+// compat for old bind_address fields before falling through to UNIX defaults.
 func Default() *Config {
 	return &Config{
-		BindAddress:  "127.0.0.1:8443",
+		SocketMode:   "0660",
 		AuthToken:    "",
 		AllowedPaths: []string{"/"},
 		LogFormat:    "text",
@@ -70,8 +84,22 @@ func (c *Config) loadFile(path string) error {
 }
 
 func (c *Config) loadEnv() {
+	if v := os.Getenv("DAEMONBOX_SOCKET_TYPE"); v != "" {
+		c.SocketType = v
+	}
+	if v := os.Getenv("DAEMONBOX_SOCKET_ADDRESS"); v != "" {
+		c.SocketAddress = v
+	}
+	if v := os.Getenv("DAEMONBOX_SOCKET_MODE"); v != "" {
+		c.SocketMode = v
+	}
+	// Backward compat: DAEMONBOX_BIND_ADDRESS sets TCP address when socket fields
+	// haven't been explicitly configured via their dedicated env vars.
 	if v := os.Getenv("DAEMONBOX_BIND_ADDRESS"); v != "" {
-		c.BindAddress = v
+		if c.SocketType == "" && c.SocketAddress == "" {
+			c.SocketType = "tcp"
+			c.SocketAddress = v
+		}
 	}
 	if v := os.Getenv("DAEMONBOX_AUTH_TOKEN"); v != "" {
 		c.AuthToken = v
@@ -88,8 +116,36 @@ func (c *Config) loadEnv() {
 }
 
 func (c *Config) normalise() {
+	// Backward compat: migrate bind_address → socket fields when the new
+	// socket fields were not explicitly configured.
+	if c.BindAddress != "" && c.SocketType == "" && c.SocketAddress == "" {
+		c.SocketType = "tcp"
+		c.SocketAddress = c.BindAddress
+	}
+	// Apply defaults for socket fields if still unset.
+	if c.SocketType == "" {
+		c.SocketType = "unix"
+	}
+	if c.SocketAddress == "" {
+		switch c.SocketType {
+		case "unix":
+			c.SocketAddress = "/var/run/daemonbox/agent.sock"
+		default:
+			c.SocketAddress = "127.0.0.1:8443"
+		}
+	}
+	if c.SocketMode == "" {
+		c.SocketMode = "0660"
+	}
+	// Validate socket type.
+	switch c.SocketType {
+	case "tcp", "unix":
+	default:
+		c.SocketType = "unix"
+		c.SocketAddress = "127.0.0.1:8443"
+	}
 	if c.BindAddress == "" {
-		c.BindAddress = "127.0.0.1:8443"
+		c.BindAddress = c.SocketAddress
 	}
 	for i, p := range c.AllowedPaths {
 		c.AllowedPaths[i] = filepath.Clean(p)
@@ -107,6 +163,16 @@ func (c *Config) normalise() {
 func (c *Config) validate() error {
 	if c.AuthToken != "" && len(c.AuthToken) < 16 {
 		return fmt.Errorf("auth_token must be at least 16 characters when set")
+	}
+	if c.SocketType == "unix" {
+		if c.SocketAddress == "" {
+			return fmt.Errorf("socket_address is required when socket_type is unix")
+		}
+		if c.SocketMode != "" {
+			if _, err := strconv.ParseUint(c.SocketMode, 8, 32); err != nil {
+				return fmt.Errorf("socket_mode must be an octal file mode (e.g. \"0660\"): %w", err)
+			}
+		}
 	}
 	return nil
 }

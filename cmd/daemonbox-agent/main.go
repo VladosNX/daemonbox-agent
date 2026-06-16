@@ -47,15 +47,20 @@ func main() {
 
 	logger.Info("daemonbox-agent initializing",
 		slog.String("version", version),
-		slog.String("bind", cfg.BindAddress),
-		slog.Int("allowed_paths", len(cfg.AllowedPaths)),
-	)
+		slog.String("socket_type", cfg.SocketType),
+		slog.String("socket_address", cfg.SocketAddress),
+		slog.Int("allowed_paths", len(cfg.AllowedPaths),
+		))
 
 	// Build the HTTP handler with all middleware and routes.
 	handler := server.NewRouter(cfg, logger)
 
-	// Create and start the HTTP server.
-	srv := server.New(cfg.BindAddress, handler, logger)
+	// Create and start the HTTP server on the configured transport.
+	srv, err := server.New(cfg.SocketType, cfg.SocketAddress, cfg.SocketMode, handler, logger)
+	if err != nil {
+		logger.Error("failed to create server", slog.String("error", err.Error()))
+		os.Exit(1)
+	}
 
 	// Trap SIGINT and SIGTERM for graceful shutdown.
 	sigCh := make(chan os.Signal, 1)

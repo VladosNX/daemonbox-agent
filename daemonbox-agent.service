@@ -1,0 +1,28 @@
+[Unit]
+Description=daemonbox-agent — Local system control daemon
+Documentation=https://github.com/daemonbox/daemonbox-agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/daemonbox-agent --config /etc/daemonbox-agent/daemonbox-agent.conf
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+
+# Security hardening
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SYS_BOOT CAP_KILL
+NoNewPrivileges=true
+PrivateDevices=true
+ProtectSystem=full
+ProtectHome=false
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=daemonbox-agent
+
+[Install]
+WantedBy=multi-user.target

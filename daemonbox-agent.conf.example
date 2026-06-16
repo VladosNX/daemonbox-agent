@@ -1,0 +1,14 @@
+{
+    "bind_address": "127.0.0.1:8443",
+    "auth_token": "replace-with-a-secure-random-token-at-least-32-chars",
+    "allowed_paths": [
+        "/etc",
+        "/home",
+        "/opt",
+        "/srv",
+        "/var/log",
+        "/tmp"
+    ],
+    "log_format": "text",
+    "log_level": "info"
+}

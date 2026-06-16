@@ -105,11 +105,8 @@ func (c *Config) normalise() {
 }
 
 func (c *Config) validate() error {
-	if c.AuthToken == "" {
-		return fmt.Errorf("auth_token is required — set via config file or DAEMONBOX_AUTH_TOKEN environment variable")
-	}
-	if len(c.AuthToken) < 16 {
-		return fmt.Errorf("auth_token must be at least 16 characters")
+	if c.AuthToken != "" && len(c.AuthToken) < 16 {
+		return fmt.Errorf("auth_token must be at least 16 characters when set")
 	}
 	return nil
 }

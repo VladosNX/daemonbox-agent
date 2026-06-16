@@ -32,10 +32,11 @@ sudo systemctl status daemonbox-agent
 
 ## API Reference
 
-All authenticated endpoints require the header:
+Authenticated endpoints require the header (auth is optional — skip `auth_token` in config for local-only no-auth mode):
 ```
 X-DAEMONBOX-TOKEN: <your-auth-token>
 ```
+If no `auth_token` is configured, all requests pass through without authentication.
 
 ### Health check (no auth)
 ```
@@ -122,7 +123,7 @@ make build-linux-386    # 32-bit x86
 ## Security
 
 - **Local-only by default**: binds to `127.0.0.1:8443`
-- **Token authentication**: shared secret via `X-DAEMONBOX-TOKEN` header (constant-time comparison)
+- **Optional token authentication**: shared secret via `X-DAEMONBOX-TOKEN` header (constant-time comparison). Leave `auth_token` empty or unset to skip auth entirely.
 - **Filesystem sandbox**: all FS operations restricted to configurable allowlist
 - **Panic recovery**: middleware catches panics, logs stack trace, returns 500
 - **Context timeouts**: all system commands bound by context deadlines
